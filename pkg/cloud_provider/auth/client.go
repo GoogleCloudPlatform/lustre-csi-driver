@@ -36,6 +36,9 @@ func NewHTTPClient(ctx context.Context, tokenSource oauth2.TokenSource) *http.Cl
 }
 
 func newHTTPClientWithTimeout(ctx context.Context, tokenSource oauth2.TokenSource, responseHeaderTimeout time.Duration) *http.Client {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	customClient := &http.Client{
 		Transport: newHTTPTransport(responseHeaderTimeout),
 	}

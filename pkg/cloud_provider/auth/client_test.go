@@ -83,6 +83,28 @@ func TestNewHTTPClient_TransportConfig(t *testing.T) {
 	}
 }
 
+func TestNewHTTPClient_NilContext(t *testing.T) {
+	t.Parallel()
+
+	var nilCtx context.Context
+	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"})
+	client := NewHTTPClient(nilCtx, ts)
+	if client == nil {
+		t.Fatal("expected non-nil client")
+	}
+	oauth2Transport, ok := client.Transport.(*oauth2.Transport)
+	if !ok {
+		t.Fatalf("expected *oauth2.Transport, got %T", client.Transport)
+	}
+	baseTransport, ok := oauth2Transport.Base.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport base, got %T", oauth2Transport.Base)
+	}
+	if baseTransport.ResponseHeaderTimeout != DefaultResponseHeaderTimeout {
+		t.Errorf("expected ResponseHeaderTimeout %v, got %v", DefaultResponseHeaderTimeout, baseTransport.ResponseHeaderTimeout)
+	}
+}
+
 func TestNewHTTPClient_StalledResponseHeadersTimeout(t *testing.T) {
 	t.Parallel()
 
