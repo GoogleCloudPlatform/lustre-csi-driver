@@ -82,13 +82,14 @@ func (a *AltTokenSource) token() (*oauth2.Token, error) {
 
 // NewAltTokenSource constructs a new alternate token source for generating tokens.
 func NewAltTokenSource(ctx context.Context, tokenURL, tokenBody string) oauth2.TokenSource {
-	client := oauth2.NewClient(ctx, google.ComputeTokenSource(""))
-	a := &AltTokenSource{
-		oauthClient: client,
+	return oauth2.ReuseTokenSource(nil, newAltTokenSource(ctx, google.ComputeTokenSource(""), tokenURL, tokenBody))
+}
+
+func newAltTokenSource(ctx context.Context, baseTokenSource oauth2.TokenSource, tokenURL, tokenBody string) *AltTokenSource {
+	return &AltTokenSource{
+		oauthClient: NewHTTPClient(ctx, baseTokenSource),
 		tokenURL:    tokenURL,
 		tokenBody:   tokenBody,
 		throttle:    flowcontrol.NewTokenBucketRateLimiter(tokenURLQPS, tokenURLBurst),
 	}
-
-	return oauth2.ReuseTokenSource(nil, a)
 }
