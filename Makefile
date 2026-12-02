@@ -152,7 +152,7 @@ verify:
 	hack/verify-all.sh
 
 unit-test:
-	go test -v -mod=vendor -timeout 30s "./pkg/..." -cover
+	go test -v -mod=vendor -timeout 30s "./pkg/..." "./cmd/..." -cover
 
 sanity-test:
 	go test -v -mod=vendor -timeout 30s "./test/sanity/" -run TestSanity
