@@ -32,8 +32,11 @@ const (
 	defaultSocketPath = "/var/lib/kubelet/plugins/lustre.csi.storage.gke.io/ipc.sock"
 	socketEnvVar      = "LUSTRE_IPC_SOCKET"
 	timeoutDuration   = 60 * time.Second
-	maxRetries        = 5
-	retryInterval     = 1 * time.Second
+	// Connecting to a local socket normally completes at once. A short dial
+	// timeout keeps a server that is not accepting from stalling every retry.
+	dialTimeout   = 5 * time.Second
+	maxRetries    = 5
+	retryInterval = 1 * time.Second
 )
 
 func main() {
@@ -130,7 +133,7 @@ func sendRequest(socketPath string, req protocol.Request, retries int, interval 
 // dialWithRetry covers the short gap while the server is starting or restarting.
 func dialWithRetry(socketPath string, retries int, interval time.Duration, stderr io.Writer) (net.Conn, error) {
 	for attempt := 1; ; attempt++ {
-		conn, err := net.DialTimeout("unix", socketPath, timeoutDuration)
+		conn, err := net.DialTimeout("unix", socketPath, dialTimeout)
 		if err == nil {
 			return conn, nil
 		}
