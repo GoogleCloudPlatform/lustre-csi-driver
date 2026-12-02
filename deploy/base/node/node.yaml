@@ -91,6 +91,8 @@ spec:
               cpu: 5m
               memory: 10Mi
           env:
+            - name: GOMAXPROCS
+              value: "2"
             - name: KUBE_NODE_NAME
               valueFrom:
                 fieldRef:
@@ -129,6 +131,8 @@ spec:
               cpu: 10m
               memory: 10Mi
           env:
+            - name: GOMAXPROCS
+              value: "2"
             - name: DRIVER_REG_SOCK_PATH
               value: /var/lib/kubelet/plugins/lustre.csi.storage.gke.io/csi.sock
           volumeMounts:
