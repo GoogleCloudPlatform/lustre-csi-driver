@@ -45,6 +45,10 @@ const hangingScript = `#!/bin/sh
 exec sleep 30
 `
 
+const selfKillingScript = `#!/bin/sh
+kill -KILL $$
+`
+
 func setParamRequest(name, value string) protocol.Request {
 	return protocol.Request{
 		Action:   protocol.ActionSetParam,
@@ -457,18 +461,42 @@ func TestServerRunsOnlyTheFixedCommands(t *testing.T) {
 	})
 }
 
-func TestServerStopsAHungCommand(t *testing.T) {
+func TestServerReportsACommandKilledByASignal(t *testing.T) {
 	// Not parallel, for the same reason as TestServerRunsOnlyTheFixedCommands.
-	s := newServer()
-	s.lctlPath = writeScript(t, "lctl", hangingScript)
-	s.execTimeout = 200 * time.Millisecond
-	sock := serve(t, s)
+	tests := []struct {
+		name        string
+		script      string
+		execTimeout time.Duration
+		wantError   string
+	}{
+		{
+			// The script sleeps for 30 seconds. If the server did not stop it,
+			// the request would fail on its own 10 second deadline.
+			name:        "the server's time limit",
+			script:      hangingScript,
+			execTimeout: 200 * time.Millisecond,
+			wantError:   "timed out after 200ms: signal: killed",
+		},
+		{
+			name:        "a signal from elsewhere",
+			script:      selfKillingScript,
+			execTimeout: 30 * time.Second,
+			wantError:   "signal: killed",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newServer()
+			s.lctlPath = writeScript(t, "lctl", tt.script)
+			s.execTimeout = tt.execTimeout
+			sock := serve(t, s)
 
-	// The script sleeps for 30 seconds. If the server did not stop it, this
-	// call would fail on its own 10 second deadline.
-	resp := roundTrip(t, sock, setParamRequest("osc.*.max_dirty_mb", "32"), 10*time.Second)
-	if resp.ExitCode == 0 {
-		t.Errorf("response = %+v, want a non-zero exit code for a command that was stopped", resp)
+			resp := roundTrip(t, sock, setParamRequest("osc.*.max_dirty_mb", "32"), 10*time.Second)
+			want := protocol.Response{ExitCode: 1, Error: tt.wantError}
+			if resp != want {
+				t.Errorf("response = %+v, want %+v", resp, want)
+			}
+		})
 	}
 }
 

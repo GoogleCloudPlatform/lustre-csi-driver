@@ -156,15 +156,22 @@ func (s *server) execute(ctx context.Context, req protocol.Request) protocol.Res
 	stderr := stderrBuf.String()
 
 	if err != nil {
-		klog.Errorf("Upcall command %s %q failed: %v, stderr: %q", binaryPath, cmdArgs, err, stderr)
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		exited := errors.As(err, &exitErr) && exitErr.ExitCode() >= 0
+		if !exited && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("timed out after %v: %w", s.execTimeout, err)
+		}
+		klog.Errorf("Upcall command %s %q failed: %v, stderr: %q", binaryPath, cmdArgs, err, stderr)
+		if exited {
 			return protocol.Response{
 				ExitCode: exitErr.ExitCode(),
 				Stdout:   stdout,
 				Stderr:   stderr,
 			}
 		}
+		// The command did not start, or a signal such as the timeout's kill
+		// ended it, so it has no exit code to pass on. Error carries the
+		// reason, because the proxy prints nothing for an exit code alone.
 		return protocol.Response{
 			ExitCode: 1,
 			Error:    err.Error(),
