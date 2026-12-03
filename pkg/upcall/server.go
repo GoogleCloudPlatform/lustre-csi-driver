@@ -25,30 +25,38 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/GoogleCloudPlatform/lustre-csi-driver/pkg/upcall/protocol"
 	"k8s.io/klog/v2"
 )
 
 const (
 	containerSocketPath = "/csi/ipc.sock"
-	iamUpcallBinary     = "l_gssiam_upcall"
 	iamUpcallPath       = "/usr/sbin/l_gssiam_upcall"
 	lctlPath            = "/usr/sbin/lctl"
+	maxRequestBytes     = 1024 * 1024
+	socketWriteTimeout  = 10 * time.Second
 )
 
-type Request struct {
-	Args []string `json:"args"`
-	Env  []string `json:"env"`
+// server holds the settings that tests replace: the two binaries it may run and its timeouts.
+type server struct {
+	lctlPath      string
+	iamUpcallPath string
+	readTimeout   time.Duration
+	execTimeout   time.Duration
 }
 
-type Response struct {
-	ExitCode int    `json:"exitCode"`
-	Stdout   string `json:"stdout"`
-	Stderr   string `json:"stderr"`
-	Error    string `json:"error,omitempty"`
+func newServer() *server {
+	return &server{
+		lctlPath:      lctlPath,
+		iamUpcallPath: iamUpcallPath,
+		readTimeout:   10 * time.Second,
+		execTimeout:   45 * time.Second,
+	}
 }
 
 // StartServer starts the Unix domain socket server inside the container.
@@ -78,6 +86,7 @@ func StartServer(ctx context.Context) error {
 		_ = os.Remove(containerSocketPath)
 	}()
 
+	s := newServer()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -88,86 +97,82 @@ func StartServer(ctx context.Context) error {
 			continue
 		}
 
-		go handleConnection(ctx, conn)
+		go s.handleConnection(ctx, conn)
 	}
 }
 
-func handleConnection(ctx context.Context, conn net.Conn) {
+func (s *server) handleConnection(ctx context.Context, conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 
-	var req Request
+	// Without a deadline, a client that connects and sends nothing holds this goroutine forever.
+	_ = conn.SetReadDeadline(time.Now().Add(s.readTimeout))
+
+	var req protocol.Request
 	// Limit request reading payload size to 1MB to protect against resource exhaustion.
-	limitedReader := io.LimitReader(conn, 1024*1024)
-	decoder := json.NewDecoder(limitedReader)
+	decoder := json.NewDecoder(io.LimitReader(conn, maxRequestBytes))
+	// Unknown fields are an error, which is what refuses the old {args, env} request format.
+	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
-		sendResponse(conn, Response{ExitCode: 1, Error: fmt.Sprintf("invalid request format: %v", err)})
+		klog.Errorf("Refusing upcall request with invalid format: %v", err)
+		sendResponse(conn, protocol.Response{ExitCode: 1, Error: fmt.Sprintf("invalid request format: %v", err)})
 		return
 	}
 
-	resp := executeCommand(ctx, req)
-	sendResponse(conn, resp)
+	sendResponse(conn, s.execute(ctx, req))
 }
 
-func sendResponse(conn net.Conn, resp Response) {
-	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+func sendResponse(conn net.Conn, resp protocol.Response) {
+	_ = conn.SetWriteDeadline(time.Now().Add(socketWriteTimeout))
 	encoder := json.NewEncoder(conn)
 	if err := encoder.Encode(resp); err != nil {
 		klog.Errorf("Failed to encode IPC response: %v", err)
 	}
 }
 
-func executeCommand(ctx context.Context, req Request) Response {
-	if len(req.Args) == 0 {
-		return Response{ExitCode: 1, Error: "empty command arguments"}
-	}
-
-	binaryPath := req.Args[0]
-	cmdArgs := req.Args[1:]
-
-	if filepath.Base(binaryPath) == iamUpcallBinary {
-		// Route generic upcall invocation name to the absolute container path.
-		binaryPath = iamUpcallPath
-	}
-
-	// Strict Security Whitelist Validation.
-	if err := validateCommand(binaryPath, cmdArgs); err != nil {
+func (s *server) execute(ctx context.Context, req protocol.Request) protocol.Response {
+	binaryPath, cmdArgs, err := s.buildCommand(req)
+	if err != nil {
 		klog.Errorf("Security rejection: %v", err)
-		return Response{ExitCode: 1, Error: fmt.Sprintf("security rejection: %v", err)}
+		return protocol.Response{ExitCode: 1, Error: fmt.Sprintf("security rejection: %v", err)}
 	}
 
-	klog.V(4).Infof("Executing whitelisted upcall: %v", req.Args)
+	klog.V(4).Infof("Executing upcall action %q: %s %q", req.Action, binaryPath, cmdArgs)
 
-	// Enforce a strict execution timeout boundary (45s) to protect against resource exhaustion from hung binaries.
+	// Enforce a strict execution timeout boundary to protect against resource exhaustion from hung binaries.
 	// Uses the parent application context so pending upcalls cancel immediately on driver shutdown.
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, s.execTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, binaryPath, cmdArgs...)
-
-	// Sanitize incoming environment variables to block execution hijack vectors (e.g. LD_PRELOAD).
-	// The os.Environ() comes last, ensuring container variables (like KUBERNETES_SERVICE_HOST) take precedence.
-	cleanHostEnv := sanitizeEnv(req.Env)
-	cmd.Env = append(cleanHostEnv, os.Environ()...)
+	// The command runs with the container's environment. A request has no way to add to it.
+	cmd.Env = os.Environ()
 
 	var stdoutBuf, stderrBuf strings.Builder
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
 
-	err := cmd.Run()
+	err = cmd.Run()
 	stdout := stdoutBuf.String()
 	stderr := stderrBuf.String()
 
 	if err != nil {
-		klog.Errorf("Upcall command %s %v failed: %v, stderr: %s", binaryPath, cmdArgs, err, stderr)
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return Response{
+		exited := errors.As(err, &exitErr) && exitErr.ExitCode() >= 0
+		if !exited && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("timed out after %v: %w", s.execTimeout, err)
+		}
+		klog.Errorf("Upcall command %s %q failed: %v, stderr: %q", binaryPath, cmdArgs, err, stderr)
+		if exited {
+			return protocol.Response{
 				ExitCode: exitErr.ExitCode(),
 				Stdout:   stdout,
 				Stderr:   stderr,
 			}
 		}
-		return Response{
+		// The command did not start, or a signal such as the timeout's kill
+		// ended it, so it has no exit code to pass on. Error carries the
+		// reason, because the proxy prints nothing for an exit code alone.
+		return protocol.Response{
 			ExitCode: 1,
 			Error:    err.Error(),
 			Stdout:   stdout,
@@ -175,81 +180,80 @@ func executeCommand(ctx context.Context, req Request) Response {
 		}
 	}
 
-	klog.V(4).Infof("Upcall command %s %v succeeded", binaryPath, cmdArgs)
-	return Response{
+	klog.V(4).Infof("Upcall command %s %q succeeded", binaryPath, cmdArgs)
+	return protocol.Response{
 		ExitCode: 0,
 		Stdout:   stdout,
 		Stderr:   stderr,
 	}
 }
 
-var allowedLustrePrefixes = []string{
-	"osc.",
-	"mdc.",
-	"llite.",
-	"ldlm.",
-}
+// buildCommand returns the fixed binary and the arguments for a request, or an error if the request is not allowed.
+func (s *server) buildCommand(req protocol.Request) (string, []string, error) {
+	switch req.Action {
+	case protocol.ActionSetParam:
+		if req.SetParam == nil {
+			return "", nil, errors.New("missing setParam payload")
+		}
+		if req.IamUpcall != nil {
+			return "", nil, errors.New("unexpected iamUpcall payload for set_param action")
+		}
+		if err := validateSetParam(req.SetParam); err != nil {
+			return "", nil, err
+		}
+		return s.lctlPath, []string{"set_param", req.SetParam.Name + "=" + req.SetParam.Value}, nil
 
-func validateCommand(binary string, args []string) error {
-	switch binary {
-	case lctlPath:
-		if len(args) < 2 || args[0] != "set_param" {
-			return fmt.Errorf("unauthorized lctl subcommand or arguments: %v", args)
+	case protocol.ActionIamUpcall:
+		if req.IamUpcall == nil {
+			return "", nil, errors.New("missing iamUpcall payload")
 		}
-		for _, arg := range args[1:] {
-			if strings.HasPrefix(arg, "-") {
-				return fmt.Errorf("unauthorized lctl option/flag: %s", arg)
-			}
-			key := arg
-			if idx := strings.Index(arg, "="); idx != -1 {
-				key = arg[:idx]
-			}
-			if !isAllowedParam(key) {
-				return fmt.Errorf("unauthorized lctl parameter key: %s", key)
-			}
+		if req.SetParam != nil {
+			return "", nil, errors.New("unexpected setParam payload for iam_upcall action")
 		}
-		return nil
-	case iamUpcallPath:
-		// Allow the IAM upcall binary.
-		return nil
+		if err := validateIamUpcall(req.IamUpcall); err != nil {
+			return "", nil, err
+		}
+		return s.iamUpcallPath, req.IamUpcall.Args, nil
+
 	default:
-		return fmt.Errorf("unauthorized binary path execution request: %s", binary)
+		return "", nil, fmt.Errorf("unauthorized action: %q", req.Action)
 	}
 }
 
-func isAllowedParam(key string) bool {
-	if strings.Contains(strings.ToLower(key), "upcall") {
-		return false
+// allowedParamName accepts a client subsystem followed by dot-separated
+// components. lctl expands glob and brace patterns in a name before it opens
+// anything, so the only pattern character allowed is "*", and not in the last
+// component.
+var allowedParamName = regexp.MustCompile(`^(osc|mdc|llite|ldlm)(\.[A-Za-z0-9_*-]+)*\.[a-z0-9_]+$`)
+
+func validateSetParam(req *protocol.SetParamRequest) error {
+	if !isAllowedParam(req.Name) {
+		return fmt.Errorf("unauthorized lctl parameter key: %q", req.Name)
 	}
-	// Prevent wildcard and escape bypasses in the parameter name (the last component).
-	idx := strings.LastIndex(key, ".")
-	if idx == -1 {
-		return false
-	}
-	lastComponent := key[idx+1:]
-	if len(lastComponent) == 0 || strings.ContainsAny(lastComponent, "*?[]\\") {
-		return false
-	}
-	for _, prefix := range allowedLustrePrefixes {
-		if strings.HasPrefix(key, prefix) && len(key) > len(prefix) {
-			return true
+	// Values with whitespace are refused. Every parameter the kernel is known
+	// to send here takes a single word, and refusing the rest keeps multi-word
+	// commands such as a PCC attach from being set by the Lustre server.
+	for _, r := range req.Value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("unauthorized whitespace or control character in the value of %q", req.Name)
 		}
 	}
-	return false
+	return nil
 }
 
-func sanitizeEnv(env []string) []string {
-	var clean []string
-	for _, v := range env {
-		if parts := strings.SplitN(v, "=", 2); len(parts) > 0 {
-			key := parts[0]
-			// Strip dangerous runtime library hijack variables.
-			if strings.HasPrefix(key, "LD_") || strings.HasPrefix(key, "PYTHON") || strings.HasPrefix(key, "PERL") {
-				klog.Warningf("Security stripping suspicious environment variable from upcall payload: %s", key)
-				continue
-			}
-			clean = append(clean, v)
+func validateIamUpcall(req *protocol.IamUpcallRequest) error {
+	for _, arg := range req.Args {
+		if strings.ContainsRune(arg, '\x00') {
+			return errors.New("invalid NUL byte in iam_upcall argument")
 		}
 	}
-	return clean
+	return nil
+}
+
+func isAllowedParam(name string) bool {
+	// A parameter named "upcall" holds the path of a program the kernel runs as root.
+	if strings.Contains(strings.ToLower(name), "upcall") {
+		return false
+	}
+	return allowedParamName.MatchString(name)
 }

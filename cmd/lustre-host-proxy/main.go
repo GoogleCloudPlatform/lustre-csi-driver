@@ -19,115 +19,128 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/GoogleCloudPlatform/lustre-csi-driver/pkg/upcall/protocol"
 )
 
 const (
 	defaultSocketPath = "/var/lib/kubelet/plugins/lustre.csi.storage.gke.io/ipc.sock"
 	socketEnvVar      = "LUSTRE_IPC_SOCKET"
 	timeoutDuration   = 60 * time.Second
-	iamUpcallBinary   = "l_gssiam_upcall"
+	// Connecting to a local socket normally completes at once. A short dial
+	// timeout keeps a server that is not accepting from stalling every retry.
+	dialTimeout   = 5 * time.Second
+	maxRetries    = 5
+	retryInterval = 1 * time.Second
 )
 
-type Request struct {
-	Args []string `json:"args"`
-	Env  []string `json:"env"`
-}
-
-type Response struct {
-	ExitCode int    `json:"exitCode"`
-	Stdout   string `json:"stdout"`
-	Stderr   string `json:"stderr"`
-	Error    string `json:"error,omitempty"`
-}
-
 func main() {
-	invocationName := filepath.Base(os.Args[0])
-
-	var args []string
-	if invocationName == iamUpcallBinary {
-		// When invoked as the upcall symlink, we forward all arguments including the invocation name.
-		args = os.Args
-	} else {
-		if len(os.Args) < 2 {
-			fmt.Fprintf(os.Stderr, "Usage: %s <command> [args...]\n", os.Args[0])
-			os.Exit(1)
-		}
-		args = os.Args[1:]
-	}
-
 	socketPath := os.Getenv(socketEnvVar)
 	if socketPath == "" {
 		socketPath = defaultSocketPath
 	}
+	os.Exit(run(os.Args, socketPath, os.Stdout, os.Stderr))
+}
 
-	req := Request{
-		Args: args,
-		Env:  os.Environ(),
+// run sends the request that args describe to the IPC server, copies the
+// command's output to stdout and stderr, and returns the exit code to use.
+func run(args []string, socketPath string, stdout, stderr io.Writer) int {
+	req, err := buildRequest(args)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%v\n", err)
+		return 1
 	}
 
+	resp, err := sendRequest(socketPath, req, maxRetries, retryInterval, stderr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%v\n", err)
+		return 1
+	}
+
+	if resp.Error != "" {
+		_, _ = fmt.Fprintf(stderr, "Container execution error: %s\n", resp.Error)
+	}
+	_, _ = io.WriteString(stdout, resp.Stdout)
+	_, _ = io.WriteString(stderr, resp.Stderr)
+
+	return resp.ExitCode
+}
+
+// buildRequest turns the proxy's command line into a request. The kernel runs
+// the proxy through the IAM upcall symlink, and the udev rule runs it as
+// "lustre-host-proxy set_param <name> <value>".
+func buildRequest(args []string) (protocol.Request, error) {
+	if len(args) == 0 {
+		return protocol.Request{}, fmt.Errorf("missing invocation arguments")
+	}
+
+	if filepath.Base(args[0]) == protocol.IamUpcallBinary {
+		// args[0] is dropped because the server runs its own l_gssiam_upcall binary.
+		return protocol.Request{
+			Action:    protocol.ActionIamUpcall,
+			IamUpcall: &protocol.IamUpcallRequest{Args: args[1:]},
+		}, nil
+	}
+
+	if len(args) != 4 || args[1] != string(protocol.ActionSetParam) {
+		return protocol.Request{}, fmt.Errorf("usage: %s set_param <name> <value>", args[0])
+	}
+
+	return protocol.Request{
+		Action:   protocol.ActionSetParam,
+		SetParam: &protocol.SetParamRequest{Name: args[2], Value: args[3]},
+	}, nil
+}
+
+// sendRequest sends req to the IPC server at socketPath and returns its response.
+func sendRequest(socketPath string, req protocol.Request, retries int, interval time.Duration, stderr io.Writer) (protocol.Response, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error marshaling request: %v\n", err)
-		os.Exit(1)
+		return protocol.Response{}, fmt.Errorf("error marshaling request: %w", err)
 	}
 
-	var conn net.Conn
-	const maxRetries = 5
-	const retryInterval = 1 * time.Second
-
-	for i := range maxRetries {
-		conn, err = net.DialTimeout("unix", socketPath, timeoutDuration)
-		if err == nil {
-			break
-		}
-		fmt.Fprintf(os.Stderr, "Attempt %d: failed to connect to CSI IPC socket %s: %v. Retrying in %v...\n", i+1, socketPath, err, retryInterval)
-		time.Sleep(retryInterval)
-	}
-
+	conn, err := dialWithRetry(socketPath, retries, interval, stderr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Fatal: could not connect to CSI IPC socket %s after %d attempts: %v\n", socketPath, maxRetries, err)
-		os.Exit(1)
+		return protocol.Response{}, err
 	}
 	defer func() { _ = conn.Close() }()
 
 	// Set deadlines for read/write operations.
 	_ = conn.SetDeadline(time.Now().Add(timeoutDuration))
 
-	// Write the payload.
-	_, err = conn.Write(payload)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error writing payload to socket: %v\n", err)
-		os.Exit(1)
+	if _, err := conn.Write(payload); err != nil {
+		return protocol.Response{}, fmt.Errorf("error writing payload to socket: %w", err)
 	}
 
-	// Close writing side to signal EOF to the container's json.NewDecoder.
-	// Do not remove CloseWrite() otherwise the container server will block indefinitely.
+	// Nothing more follows the request, so close the write side.
 	if unixConn, ok := conn.(*net.UnixConn); ok {
 		_ = unixConn.CloseWrite()
 	}
 
-	// Read response.
-	var resp Response
-	decoder := json.NewDecoder(conn)
-	if err := decoder.Decode(&resp); err != nil {
-		fmt.Fprintf(os.Stderr, "Error decoding response from socket: %v\n", err)
-		os.Exit(1)
+	var resp protocol.Response
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+		return protocol.Response{}, fmt.Errorf("error decoding response from socket: %w", err)
 	}
 
-	if resp.Error != "" {
-		fmt.Fprintf(os.Stderr, "Container execution error: %s\n", resp.Error)
-	}
+	return resp, nil
+}
 
-	if resp.Stdout != "" {
-		_, _ = os.Stdout.WriteString(resp.Stdout)
+// dialWithRetry covers the short gap while the server is starting or restarting.
+func dialWithRetry(socketPath string, retries int, interval time.Duration, stderr io.Writer) (net.Conn, error) {
+	for attempt := 1; ; attempt++ {
+		conn, err := net.DialTimeout("unix", socketPath, dialTimeout)
+		if err == nil {
+			return conn, nil
+		}
+		if attempt >= retries {
+			return nil, fmt.Errorf("fatal: could not connect to CSI IPC socket %s after %d attempts: %w", socketPath, attempt, err)
+		}
+		_, _ = fmt.Fprintf(stderr, "Attempt %d: failed to connect to CSI IPC socket %s: %v. Retrying in %v...\n", attempt, socketPath, err, interval)
+		time.Sleep(interval)
 	}
-	if resp.Stderr != "" {
-		_, _ = os.Stderr.WriteString(resp.Stderr)
-	}
-
-	os.Exit(resp.ExitCode)
 }
