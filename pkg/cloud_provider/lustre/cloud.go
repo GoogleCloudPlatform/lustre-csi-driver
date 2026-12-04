@@ -96,7 +96,7 @@ func newOauthClient(ctx context.Context, tokenSource oauth2.TokenSource) (*http.
 		return nil, err
 	}
 
-	return oauth2.NewClient(ctx, tokenSource), nil
+	return auth.NewHTTPClient(ctx, tokenSource), nil
 }
 
 func maybeReadConfig(configPath string) (*ConfigFile, error) {
