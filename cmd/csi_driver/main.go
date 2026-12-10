@@ -100,9 +100,21 @@ func main() {
 			klog.Fatalf("Failed to identify primary NIC: %v", err)
 		}
 
-		// Set up host proxy and start the upcall IPC server only on COS nodes.
+		// Configure RDMA UDSP rules, host proxy, and upcall IPC server only on COS nodes.
 		// Other nodes (like Ubuntu) have Lustre client utilities installed natively on the host.
 		if hostOS == "cos" {
+			rdmaNICs, err := networkIntf.GetRDMANICsIfEnabled(ctx, *nodeID)
+			if err != nil {
+				klog.Fatalf("Failed to check RDMA support on node %s: %v", *nodeID, err)
+			}
+			if len(rdmaNICs) > 0 {
+				klog.Infof("Node %s has RDMA enabled (iRDMA NICs: %v), configuring LNet UDSP rules...", *nodeID, rdmaNICs)
+				if err := kmod.ConfigureRDMAUDSP(ctx); err != nil {
+					klog.Fatalf("Failed to configure LNet UDSP rules for RDMA: %v", err)
+				}
+				klog.Infof("Successfully configured LNet UDSP rules for RDMA.")
+			}
+
 			go func() {
 				if err := upcall.SetupHostArtifacts(*lctlTimeout); err != nil {
 					klog.Errorf("Failed to set up Lustre upcall host artifacts: %v", err)
