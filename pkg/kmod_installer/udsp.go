@@ -18,13 +18,15 @@ package kmodinstaller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
-	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/klog/v2"
 )
 
@@ -58,25 +60,33 @@ var rdmaUDSPRules = []udspRule{
 	{dst: "o2ib", priority: 0},
 }
 
-type udspShowOutput struct {
-	UDSP []udspEntry `json:"udsp"`
+// HasLnetRDMANetwork reports whether the active LNet networks module parameter
+// includes an o2ib network (e.g., "o2ib(rdma0[0,1,2,3]),tcp0(eth0)").
+// If the parameter file does not exist, it returns (false, nil).
+func HasLnetRDMANetwork() (bool, error) {
+	return hasLnetRDMANetwork(lnetNetworkParameterFile)
 }
 
-type udspEntry struct {
-	Idx    int        `json:"idx"`
-	Src    string     `json:"src"`
-	Dst    string     `json:"dst"`
-	Rte    string     `json:"rte"`
-	Action udspAction `json:"action"`
-}
-
-type udspAction struct {
-	Priority *int `json:"priority"`
+func hasLnetRDMANetwork(networkFile string) (bool, error) {
+	data, err := os.ReadFile(networkFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to read LNet network parameter file %s: %w", networkFile, err)
+	}
+	for _, entry := range strings.Split(strings.TrimSpace(string(data)), "),") {
+		netName, _, ok := strings.Cut(strings.TrimSpace(entry), "(")
+		if ok && strings.HasPrefix(netName, "o2ib") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ConfigureRDMAUDSP ensures LNet UDSP rules prioritizing o2ib are configured on the node.
-// It queries existing policies with `lnetctl udsp show` and only adds rules that are not
-// already present so it is safe to run across pod restarts.
+// Calling `lnetctl udsp add` is idempotent in the kernel: it adds the rule or updates its
+// priority with exit 0, and returns EALREADY (exit 114) if the exact rule already exists.
 func ConfigureRDMAUDSP(ctx context.Context) error {
 	return configureRDMAUDSP(ctx, runLnetctl)
 }
@@ -87,6 +97,11 @@ func runLnetctl(ctx context.Context, args []string) ([]byte, error) {
 	return cmd.CombinedOutput()
 }
 
+func isAlreadyExistsExitError(err error) bool {
+	var exitErr interface{ ExitCode() int }
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == int(syscall.EALREADY)
+}
+
 func configureRDMAUDSP(
 	ctx context.Context,
 	execLnetctl func(ctx context.Context, args []string) ([]byte, error),
@@ -94,28 +109,14 @@ func configureRDMAUDSP(
 	cmdCtx, cancel := context.WithTimeout(ctx, lnetctlTimeout)
 	defer cancel()
 
-	showOut, err := execLnetctl(cmdCtx, []string{"udsp", "show"})
-	if err != nil {
-		if cmdCtx.Err() == context.DeadlineExceeded {
-			return fmt.Errorf("lnetctl udsp show timed out after %s: %w\noutput:\n%s", lnetctlTimeout, err, string(showOut))
-		}
-		return fmt.Errorf("lnetctl udsp show failed: %w\noutput:\n%s", err, string(showOut))
-	}
-
-	existing, err := parseUDSPShowOutput(showOut)
-	if err != nil {
-		return err
-	}
-
 	for _, rule := range rdmaUDSPRules {
 		args := rule.addArgs()
-		if hasUDSPRule(existing, rule) {
-			klog.Infof("LNet UDSP rule already exists, skipping: %s %s", lnetctlPath, strings.Join(args, " "))
-			continue
-		}
-
 		out, err := execLnetctl(cmdCtx, args)
 		if err != nil {
+			if isAlreadyExistsExitError(err) {
+				klog.Infof("LNet UDSP rule already exists: %s %s", lnetctlPath, strings.Join(args, " "))
+				continue
+			}
 			if cmdCtx.Err() == context.DeadlineExceeded {
 				return fmt.Errorf("lnetctl %s timed out after %s: %w\noutput:\n%s", strings.Join(args, " "), lnetctlTimeout, err, string(out))
 			}
@@ -126,45 +127,3 @@ func configureRDMAUDSP(
 
 	return nil
 }
-
-func parseUDSPShowOutput(output []byte) ([]udspEntry, error) {
-	if len(strings.TrimSpace(string(output))) == 0 {
-		return nil, nil
-	}
-
-	var parsed udspShowOutput
-	if err := yaml.Unmarshal(output, &parsed); err != nil {
-		return nil, fmt.Errorf("failed to parse lnetctl udsp show output: %w\noutput:\n%s", err, string(output))
-	}
-	return parsed.UDSP, nil
-}
-
-func hasUDSPRule(entries []udspEntry, want udspRule) bool {
-	for _, entry := range entries {
-		if matchesUDSPRule(entry, want) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchesUDSPRule(entry udspEntry, want udspRule) bool {
-	if entry.Action.Priority == nil || *entry.Action.Priority != want.priority {
-		return false
-	}
-	return normalizeUDSPField(entry.Src) == normalizeUDSPField(want.src) &&
-		normalizeUDSPField(entry.Dst) == normalizeUDSPField(want.dst) &&
-		normalizeUDSPField(entry.Rte) == ""
-}
-
-func normalizeUDSPField(val string) string {
-	v := strings.TrimSpace(val)
-	if v == "" || strings.EqualFold(v, "NA") {
-		return ""
-	}
-	if v == "o2ib0" {
-		return "o2ib"
-	}
-	return v
-}
-

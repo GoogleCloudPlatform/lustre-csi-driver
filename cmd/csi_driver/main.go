@@ -86,7 +86,11 @@ func main() {
 
 		netlinker := network.NewNetlink()
 		nodeClient := network.NewK8sClient()
-		hostOS, err := kmod.GetNodeLabelValue(ctx, *nodeID, kmod.OSNodeLabel, nodeClient)
+		node, err := nodeClient.GetNodeWithRetry(ctx, *nodeID)
+		if err != nil {
+			klog.Fatalf("Failed to get node %s: %v", *nodeID, err)
+		}
+		hostOS, err := kmod.GetNodeLabelValue(node, kmod.OSNodeLabel)
 		if err != nil {
 			klog.Fatalf("Failed to read OS Host Info: %v", err)
 		}
@@ -103,16 +107,24 @@ func main() {
 		// Configure RDMA UDSP rules, host proxy, and upcall IPC server only on COS nodes.
 		// Other nodes (like Ubuntu) have Lustre client utilities installed natively on the host.
 		if hostOS == "cos" {
-			rdmaNICs, err := networkIntf.GetRDMANICsIfEnabled(ctx, *nodeID)
+			rdmaNICs, err := networkIntf.GetRDMANICsIfEnabled(node)
 			if err != nil {
 				klog.Fatalf("Failed to check RDMA support on node %s: %v", *nodeID, err)
 			}
 			if len(rdmaNICs) > 0 {
-				klog.Infof("Node %s has RDMA enabled (iRDMA NICs: %v), configuring LNet UDSP rules...", *nodeID, rdmaNICs)
-				if err := kmod.ConfigureRDMAUDSP(ctx); err != nil {
-					klog.Fatalf("Failed to configure LNet UDSP rules for RDMA: %v", err)
+				hasRDMANet, err := kmod.HasLnetRDMANetwork()
+				if err != nil {
+					klog.Fatalf("Failed to check active LNet RDMA network on node %s: %v", *nodeID, err)
 				}
-				klog.Infof("Successfully configured LNet UDSP rules for RDMA.")
+				if !hasRDMANet {
+					klog.Warningf("Node %s has RDMA enabled (iRDMA NICs: %v), but active LNet networks do not include o2ib; skipping LNet UDSP configuration. Please upgrade your node pool to apply RDMA LNet settings.", *nodeID, rdmaNICs)
+				} else {
+					klog.Infof("Node %s has RDMA enabled (iRDMA NICs: %v), configuring LNet UDSP rules...", *nodeID, rdmaNICs)
+					if err := kmod.ConfigureRDMAUDSP(ctx); err != nil {
+						klog.Fatalf("Failed to configure LNet UDSP rules for RDMA: %v", err)
+					}
+					klog.Infof("Successfully configured LNet UDSP rules for RDMA.")
+				}
 			}
 
 			go func() {

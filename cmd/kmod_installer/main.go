@@ -96,11 +96,15 @@ func main() {
 		klog.Fatalf("Lustre kernel module installation check failed: %v", err)
 	}
 
-	hostOS, err := kmod.GetNodeLabelValue(ctx, *nodeID, kmod.OSNodeLabel, nodeClient)
+	node, err := nodeClient.GetNodeWithRetry(ctx, *nodeID)
+	if err != nil {
+		klog.Fatalf("Failed to get node %s: %v", *nodeID, err)
+	}
+	hostOS, err := kmod.GetNodeLabelValue(node, kmod.OSNodeLabel)
 	if err != nil {
 		klog.Fatalf("Failed to read OS Host Info: %v", err)
 	}
-	previewClientVersion, err := kmod.GetNodeLabelValue(ctx, *nodeID, kmod.PreviewClientLabel, nodeClient)
+	previewClientVersion, err := kmod.GetNodeLabelValue(node, kmod.PreviewClientLabel)
 	if err != nil {
 		klog.Fatalf("Failed to read preview client version: %v", err)
 	}
@@ -108,7 +112,7 @@ func main() {
 	var rdmaNICs []string
 	if hostOS == "cos" {
 		var err error
-		rdmaNICs, err = networkIntf.GetRDMANICsIfEnabled(ctx, *nodeID)
+		rdmaNICs, err = networkIntf.GetRDMANICsIfEnabled(node)
 		if err != nil {
 			klog.Fatalf("Failed to check RDMA support on node %s: %v", *nodeID, err)
 		}
