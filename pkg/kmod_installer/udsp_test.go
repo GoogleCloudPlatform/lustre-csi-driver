@@ -19,6 +19,8 @@ package kmodinstaller
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -37,6 +39,7 @@ func TestConfigureRDMAUDSP(t *testing.T) {
 		name        string
 		showOut     string
 		showErr     error
+		addOutByArg map[string]string
 		addErrByArg map[string]error
 		wantCalls   [][]string
 		wantErr     bool
@@ -181,6 +184,26 @@ func TestConfigureRDMAUDSP(t *testing.T) {
 			wantErrSub: "lnetctl udsp show failed",
 		},
 		{
+			name:       "udsp show YAML errno with exit code 0 returns error without running adds",
+			showOut:    "show:\n    - udsp:\n          errno: -19\n          descr: \"cannot get udsp: No such device\"\n",
+			wantCalls:  [][]string{showArgs},
+			wantErr:    true,
+			wantErrSub: "lnetctl udsp show returned error",
+		},
+		{
+			name:    "udsp add YAML errno with exit code 0 returns error",
+			showOut: "",
+			addOutByArg: map[string]string{
+				strings.Join(addSrcArgs, " "): "add:\n    - udsp:\n          errno: -22\n          descr: \"cannot add udsp: Invalid argument\"\n",
+			},
+			wantCalls: [][]string{
+				showArgs,
+				addSrcArgs,
+			},
+			wantErr:    true,
+			wantErrSub: "lnetctl udsp add --src o2ib --priority 0 returned error",
+		},
+		{
 			name:       "malformed YAML from udsp show returns parse error",
 			showOut:    "udsp: [not: valid: yaml",
 			wantCalls:  [][]string{showArgs},
@@ -230,6 +253,9 @@ func TestConfigureRDMAUDSP(t *testing.T) {
 				if addErr := tc.addErrByArg[key]; addErr != nil {
 					return []byte("add failed"), addErr
 				}
+				if addOut := tc.addOutByArg[key]; addOut != "" {
+					return []byte(addOut), nil
+				}
 				return nil, nil
 			})
 
@@ -258,5 +284,87 @@ func TestConfigureRDMAUDSP_ContextDeadlineExceeded(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Errorf("configureRDMAUDSP() error = %v, want timeout error", err)
+	}
+}
+
+func TestHasLnetRDMANetwork(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		fileContent string
+		fileMissing bool
+		isDir       bool
+		want        bool
+		wantErr     bool
+	}{
+		{
+			name:        "File missing returns false without error",
+			fileMissing: true,
+			want:        false,
+		},
+		{
+			name:        "Empty file returns false",
+			fileContent: "",
+			want:        false,
+		},
+		{
+			name:        "TCP only single NIC returns false",
+			fileContent: "tcp0(eth0)\n",
+			want:        false,
+		},
+		{
+			name:        "TCP only multi NIC returns false",
+			fileContent: "tcp0(eth0,eth1)\n",
+			want:        false,
+		},
+		{
+			name:        "RDMA o2ib and tcp0 returns true",
+			fileContent: "o2ib(rdma0[0,1,2,3],rdma1[4,5,6,7]),tcp0(eth0)\n",
+			want:        true,
+		},
+		{
+			name:        "RDMA o2ib0 and tcp0 returns true",
+			fileContent: "o2ib0(rdma0),tcp0(eth0)\n",
+			want:        true,
+		},
+		{
+			name:        "tcp0 followed by o2ib returns true",
+			fileContent: "tcp0(eth0),o2ib(rdma0)\n",
+			want:        true,
+		},
+		{
+			name:    "Unreadable file returns error",
+			isDir:   true,
+			want:    false,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			networkFile := filepath.Join(t.TempDir(), "networks")
+			if !tc.fileMissing {
+				if tc.isDir {
+					if err := os.Mkdir(networkFile, 0o755); err != nil {
+						t.Fatalf("Failed to create temp dir: %v", err)
+					}
+				} else {
+					if err := os.WriteFile(networkFile, []byte(tc.fileContent), 0o644); err != nil {
+						t.Fatalf("Failed to write temp file: %v", err)
+					}
+				}
+			}
+
+			got, err := hasLnetRDMANetwork(networkFile)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("hasLnetRDMANetwork() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("hasLnetRDMANetwork() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

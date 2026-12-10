@@ -19,6 +19,7 @@ package kmodinstaller
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -56,6 +57,30 @@ func (r udspRule) addArgs() []string {
 var rdmaUDSPRules = []udspRule{
 	{src: "o2ib", priority: 0},
 	{dst: "o2ib", priority: 0},
+}
+
+// HasLnetRDMANetwork reports whether the active LNet networks module parameter
+// includes an o2ib network (e.g., "o2ib(rdma0[0,1,2,3]),tcp0(eth0)").
+// If the parameter file does not exist, it returns (false, nil).
+func HasLnetRDMANetwork() (bool, error) {
+	return hasLnetRDMANetwork(lnetNetworkParameterFile)
+}
+
+func hasLnetRDMANetwork(networkFile string) (bool, error) {
+	data, err := os.ReadFile(networkFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to read LNet network parameter file %s: %w", networkFile, err)
+	}
+	for _, entry := range strings.Split(strings.TrimSpace(string(data)), "),") {
+		netName, _, ok := strings.Cut(strings.TrimSpace(entry), "(")
+		if ok && strings.HasPrefix(netName, "o2ib") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 type udspShowOutput struct {
@@ -101,6 +126,9 @@ func configureRDMAUDSP(
 		}
 		return fmt.Errorf("lnetctl udsp show failed: %w\noutput:\n%s", err, string(showOut))
 	}
+	if hasLnetctlErrno(showOut) {
+		return fmt.Errorf("lnetctl udsp show returned error:\n%s", string(showOut))
+	}
 
 	existing, err := parseUDSPShowOutput(showOut)
 	if err != nil {
@@ -120,6 +148,9 @@ func configureRDMAUDSP(
 				return fmt.Errorf("lnetctl %s timed out after %s: %w\noutput:\n%s", strings.Join(args, " "), lnetctlTimeout, err, string(out))
 			}
 			return fmt.Errorf("lnetctl %s failed: %w\noutput:\n%s", strings.Join(args, " "), err, string(out))
+		}
+		if hasLnetctlErrno(out) {
+			return fmt.Errorf("lnetctl %s returned error:\n%s", strings.Join(args, " "), string(out))
 		}
 		klog.Infof("Configured LNet UDSP rule: %s %s", lnetctlPath, strings.Join(args, " "))
 	}
@@ -168,3 +199,46 @@ func normalizeUDSPField(val string) string {
 	return v
 }
 
+func hasLnetctlErrno(output []byte) bool {
+	if len(strings.TrimSpace(string(output))) == 0 {
+		return false
+	}
+	var doc any
+	if err := yaml.Unmarshal(output, &doc); err != nil {
+		return false
+	}
+	return containsNonZeroErrno(doc)
+}
+
+func containsNonZeroErrno(v any) bool {
+	switch node := v.(type) {
+	case map[string]any:
+		for k, val := range node {
+			if k == "errno" && isNonZeroNumber(val) {
+				return true
+			}
+			if containsNonZeroErrno(val) {
+				return true
+			}
+		}
+	case []any:
+		for _, elem := range node {
+			if containsNonZeroErrno(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isNonZeroNumber(v any) bool {
+	switch n := v.(type) {
+	case int64:
+		return n != 0
+	case float64:
+		return n != 0
+	case int:
+		return n != 0
+	}
+	return false
+}
