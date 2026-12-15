@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Do not backport major Debian upgrades (e.g., bookworm -> trixie) to all GKE release branches at once without soak and backport approval, even for CVE fixes.
 FROM gke.gcr.io/debian-base:bookworm-v1.0.7-gke.2
 
 # Set non-interactive mode for apt to prevent prompts
