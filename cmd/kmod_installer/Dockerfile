@@ -21,6 +21,7 @@ WORKDIR /go/src/github.com/GoogleCloudPlatform/lustre-csi-driver
 ADD . .
 RUN make kmod_installer GOARCH=${TARGETARCH} BINDIR=/bin
 
+# Do not backport major Debian upgrades (e.g., bookworm -> trixie) to all GKE release branches at once without soak and backport approval, even for CVE fixes.
 FROM gke.gcr.io/debian-base:trixie-v1.0.0-gke.2
 ENV DEBIAN_FRONTEND=noninteractive
 
