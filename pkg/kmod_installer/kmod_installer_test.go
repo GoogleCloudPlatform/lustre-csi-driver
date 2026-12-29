@@ -19,7 +19,6 @@ package kmodinstaller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -243,30 +242,20 @@ func TestGetLnetNetwork(t *testing.T) {
 	}
 }
 
-type mockNodeClient struct {
-	node *v1.Node
-	err  error
-}
-
-func (m *mockNodeClient) GetNodeWithRetry(ctx context.Context, nodeName string) (*v1.Node, error) {
-	return m.node, m.err
-}
-
 func TestGetNodeLabelValue(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name      string
 		labelKey  string
-		mockNode  *v1.Node
+		node      *v1.Node
 		wantValue string
-		mockErr   error
 		wantErr   bool
 	}{
 		{
 			name:     "Valid OS label found",
 			labelKey: OSNodeLabel,
-			mockNode: &v1.Node{
+			node: &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{OSNodeLabel: "cos"},
 				},
@@ -276,7 +265,7 @@ func TestGetNodeLabelValue(t *testing.T) {
 		{
 			name:     "Valid preview client label found",
 			labelKey: PreviewClientLabel,
-			mockNode: &v1.Node{
+			node: &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{PreviewClientLabel: "2.16"},
 				},
@@ -286,7 +275,7 @@ func TestGetNodeLabelValue(t *testing.T) {
 		{
 			name:     "Label missing - returns empty string",
 			labelKey: OSNodeLabel,
-			mockNode: &v1.Node{
+			node: &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{"random-key": "ubuntu"},
 				},
@@ -296,29 +285,22 @@ func TestGetNodeLabelValue(t *testing.T) {
 		{
 			name:     "Node has no labels map - returns empty string",
 			labelKey: OSNodeLabel,
-			mockNode: &v1.Node{
+			node: &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{},
 			},
 			wantValue: "",
 		},
 		{
-			name:      "API error from k8s client",
+			name:      "Nil node object",
 			labelKey:  OSNodeLabel,
-			mockErr:   fmt.Errorf("k8s node timeout"),
-			wantValue: "",
-			wantErr:   true,
-		},
-		{
-			name:      "Nil node object returned without error",
-			labelKey:  OSNodeLabel,
-			mockNode:  nil,
+			node:      nil,
 			wantValue: "",
 			wantErr:   true,
 		},
 		{
 			name:     "Label value with surrounding whitespace is trimmed",
 			labelKey: PreviewClientLabel,
-			mockNode: &v1.Node{
+			node: &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{PreviewClientLabel: "  2.16  "},
 				},
@@ -330,12 +312,7 @@ func TestGetNodeLabelValue(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			client := &mockNodeClient{
-				node: tc.mockNode,
-				err:  tc.mockErr,
-			}
-
-			got, err := GetNodeLabelValue(context.Background(), "node-name", tc.labelKey, client)
+			got, err := GetNodeLabelValue(tc.node, tc.labelKey)
 
 			// Error check
 			if (err != nil) != tc.wantErr {

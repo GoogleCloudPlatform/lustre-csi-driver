@@ -581,14 +581,11 @@ func (rm *RouteManager) writeSysctl(path, val string) error {
 // discovers and returns the sorted list of iRDMA/idpf RDMA network interfaces.
 // Returns nil, nil when the RDMA label is not enabled. Returns an error if the label
 // is enabled but no iRDMA interfaces are detected.
-func (rm *RouteManager) GetRDMANICsIfEnabled(ctx context.Context, nodeID string) ([]string, error) {
-	node, err := rm.nc.GetNodeWithRetry(ctx, nodeID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get node %s: %w", nodeID, err)
-	}
+func (rm *RouteManager) GetRDMANICsIfEnabled(node *v1.Node) ([]string, error) {
 	if node == nil {
-		return nil, fmt.Errorf("node %s is nil", nodeID)
+		return nil, errors.New("node is nil")
 	}
+	nodeID := node.Name
 	labels := node.GetLabels()
 	rdmaVal := strings.ToLower(strings.TrimSpace(labels[RDMANodeLabel]))
 	if rdmaVal != "true" {

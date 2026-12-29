@@ -29,8 +29,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/GoogleCloudPlatform/lustre-csi-driver/pkg/network"
 	"github.com/GoogleCloudPlatform/lustre-csi-driver/pkg/util"
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -400,13 +400,9 @@ func parseLnetNetwork(networkStr string) []string {
 }
 
 // GetNodeLabelValue returns the value of the specified label from the node.
-func GetNodeLabelValue(ctx context.Context, nodeID string, labelKey string, nc network.NodeClient) (string, error) {
-	node, err := nc.GetNodeWithRetry(ctx, nodeID)
-	if err != nil {
-		return "", err
-	}
+func GetNodeLabelValue(node *v1.Node, labelKey string) (string, error) {
 	if node == nil {
-		return "", fmt.Errorf("node object %s is empty", nodeID)
+		return "", errors.New("node object is nil")
 	}
 	return strings.TrimSpace(node.GetLabels()[labelKey]), nil
 }

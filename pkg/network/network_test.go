@@ -885,7 +885,6 @@ func TestGetRDMANICsIfEnabled(t *testing.T) {
 	tests := []struct {
 		name         string
 		node         *v1.Node
-		nodeErr      error
 		irdmaNICs    []string
 		irdmaNICsErr error
 		wantNICs     []string
@@ -895,6 +894,7 @@ func TestGetRDMANICsIfEnabled(t *testing.T) {
 			name: "matched rdma=true with irdma NICs present and sorted",
 			node: &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-node",
 					Labels: map[string]string{
 						RDMANodeLabel: "true",
 					},
@@ -908,6 +908,7 @@ func TestGetRDMANICsIfEnabled(t *testing.T) {
 			name: "rdma=true but no irdma NICs found on machine",
 			node: &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-node",
 					Labels: map[string]string{
 						RDMANodeLabel: "true",
 					},
@@ -921,6 +922,7 @@ func TestGetRDMANICsIfEnabled(t *testing.T) {
 			name: "rdma=true but irdma discovery fails",
 			node: &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-node",
 					Labels: map[string]string{
 						RDMANodeLabel: "true",
 					},
@@ -934,6 +936,7 @@ func TestGetRDMANICsIfEnabled(t *testing.T) {
 			name: "rdma=false with irdma NICs present",
 			node: &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-node",
 					Labels: map[string]string{
 						RDMANodeLabel: "false",
 					},
@@ -947,6 +950,7 @@ func TestGetRDMANICsIfEnabled(t *testing.T) {
 			name: "missing rdma label",
 			node: &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
+					Name:   "test-node",
 					Labels: map[string]string{},
 				},
 			},
@@ -955,9 +959,8 @@ func TestGetRDMANICsIfEnabled(t *testing.T) {
 			wantErr:   false,
 		},
 		{
-			name:     "node get error",
+			name:     "nil node",
 			node:     nil,
-			nodeErr:  errors.New("api error"),
 			wantNICs: nil,
 			wantErr:  true,
 		},
@@ -965,16 +968,12 @@ func TestGetRDMANICsIfEnabled(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fakeNC := &fakeNodeClient{
-				getNodeResp: tt.node,
-				getNodeErr:  tt.nodeErr,
-			}
 			fakeNL := &fakeNetlink{
 				getIRDMANICsResponse: tt.irdmaNICs,
 				getIRDMANICsErr:      tt.irdmaNICsErr,
 			}
-			rm := Manager(fakeNL, fakeNC, nil)
-			gotNICs, err := rm.GetRDMANICsIfEnabled(context.Background(), "test-node")
+			rm := Manager(fakeNL, nil, nil)
+			gotNICs, err := rm.GetRDMANICsIfEnabled(tt.node)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("GetRDMANICsIfEnabled() error = %v, wantErr %v", err, tt.wantErr)
 			}
